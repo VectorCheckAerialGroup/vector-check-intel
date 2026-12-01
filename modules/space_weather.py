@@ -1,5 +1,6 @@
 import urllib.request
 import json
+import re
 from datetime import datetime, timezone
 
 
@@ -400,10 +401,16 @@ def _glotec(lat, lon):
         if not err and isinstance(g, dict):
             latest = cand
             break
-        errs.append(f"{cand['url'].rsplit('/', 1)[-1]}: {(err or 'bad file').split(' (url:')[0]}")
+        e = (err or "bad file").split(" (url:")[0]
+        m = re.search(r"HTTP (\d{3})", e)
+        errs.append(f"HTTP {m.group(1)}" if m else e.replace("HttpFetchError: ", ""))
         g = None
     if g is None:
-        return {"ok": False, "error": "GloTEC maps unreadable: " + "; ".join(errs)}
+        # Short enough to read on the tile; full list stays in the payload.
+        uniq = sorted(set(errs))
+        return {"ok": False,
+                "error": f"index OK, newest {len(errs)} maps refused ({', '.join(uniq)})",
+                "map_errors": errs}
     pts = []
     for f in g.get("features") or []:
         try:
