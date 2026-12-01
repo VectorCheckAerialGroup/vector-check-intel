@@ -531,14 +531,18 @@ def verify_profile(layers: list, model_columns: dict,
 
     # Best model by the same UAS-operational composite the surface scorecard
     # uses: wind ×3 + temp ×1 + press ×0.5 + dir ×0.05. (No gust at altitude.)
+    # Weighted MEAN over the variables actually scored, rescaled to the full
+    # weight sum (2026-12-01, audit A5): the old weighted sum skipped missing
+    # variables, so a model missing pressure or RH scored better for it.
+    _W = {"wind_mae": 3.0, "temp_mae": 1.0, "pressure_mae": 0.5,
+          "dir_mae": 0.05, "rh_mae": 0.05}
+
     def _composite(s: dict) -> float:
-        score = 0.0
-        if s["wind_mae"] is not None:  score += s["wind_mae"] * 3.0
-        if s["temp_mae"] is not None:  score += s["temp_mae"] * 1.0
-        if s["pressure_mae"] is not None: score += s["pressure_mae"] * 0.5
-        if s["dir_mae"] is not None:   score += s["dir_mae"] * 0.05
-        if s["rh_mae"] is not None:    score += s["rh_mae"] * 0.05
-        return score if any(s[k] is not None for k in ["wind_mae", "temp_mae"]) else float("inf")
+        if s["wind_mae"] is None and s["temp_mae"] is None:
+            return float("inf")
+        num = sum(w * s[k] for k, w in _W.items() if s[k] is not None)
+        den = sum(w for k, w in _W.items() if s[k] is not None)
+        return num / den * sum(_W.values())
 
     scored = [(m, _composite(s)) for m, s in model_scores.items()]
     scored = [(m, c) for m, c in scored if c != float("inf")]
@@ -705,37 +709,44 @@ def _build_meteomatics_column(model_id: str, lat: float, lon: float,
     validdate = launch_time.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     surface_params = ["t_2m:C", "relative_humidity_2m:p",
-                      "wind_speed_10m:kn", "wind_dir_10m:d", "msl_pressure:hPa"]
+                      "wind_speed_10m:kn", "wind_dir_10m:d", "sfc_pressure:hPa"]
     level_params = []
     for p in _SOUNDING_P_LEVELS:
         level_params += [f"t_{p}hPa:C", f"relative_humidity_{p}hPa:p",
                          f"wind_speed_{p}hPa:kn", f"wind_dir_{p}hPa:d",
-                         f"geopotential_height_{p}hPa:m"]
+                         f"gh_{p}hPa:m"]
 
     # Filter blocklisted params for this model (per-model 404 avoidance).
     block = _MODEL_PARAM_BLOCKLIST.get(model_id, set())
     all_params = [p for p in (surface_params + level_params) if p not in block]
-    param_str = ",".join(all_params)
-
-    url = f"{METEOMATICS_BASE}/{validdate}/{param_str}/{lat:.4f},{lon:.4f}/json?model={model_id}"
-
-    try:
-        from modules.meteomatics_provider import _mm_fetch_json as _mmfj
-        payload = _mmfj(url, timeout=12, retries=1, basic_auth=creds)
-    except Exception as e:
-        logger.warning("Meteomatics column fetch failed for %s: %s", model_id, e)
+    # Batches of 10 parameters: the documented per-query cap (Meteomatics
+    # Appendix). This was one 25-parameter request until 2026-12-01, and the
+    # geopotential name did not match the provider's ("gh_<p>hPa:m").
+    from modules.meteomatics_provider import (
+        _mm_fetch_json as _mmfj, METEOMATICS_BATCH_SIZE, MM_RESERVED_VALUES)
+    blocks: list = []
+    for i in range(0, len(all_params), METEOMATICS_BATCH_SIZE):
+        param_str = ",".join(all_params[i:i + METEOMATICS_BATCH_SIZE])
+        url = f"{METEOMATICS_BASE}/{validdate}/{param_str}/{lat:.4f},{lon:.4f}/json?source={model_id}"
+        try:
+            payload = _mmfj(url, timeout=12, retries=1, basic_auth=creds)
+            blocks.extend(payload.get("data") or [])
+        except Exception as e:
+            logger.warning("Meteomatics column batch failed for %s: %s", model_id, e)
+    if not blocks:
         return None
 
     # Meteomatics returns one block per parameter with a single coordinate,
     # single date. Flatten into a param→value dict.
     pv: dict = {}
-    for block_d in (payload.get("data") or []):
+    for block_d in blocks:
         param = block_d.get("parameter")
         coords = block_d.get("coordinates") or []
         if not coords:
             continue
         dates = coords[0].get("dates") or []
-        if dates and dates[0].get("value") is not None:
+        if dates and dates[0].get("value") is not None \
+                and dates[0].get("value") not in MM_RESERVED_VALUES:
             try:
                 pv[param] = float(dates[0]["value"])
             except (TypeError, ValueError):
@@ -746,11 +757,14 @@ def _build_meteomatics_column(model_id: str, lat: float, lon: float,
         "rh": pv.get("relative_humidity_2m:p"),
         "wind_kt": pv.get("wind_speed_10m:kn"),
         "dir": pv.get("wind_dir_10m:d"),
-        "press_hpa": pv.get("msl_pressure:hPa"),
+        # Station pressure, like the Open-Meteo column and the aircraft.
+        # Was msl_pressure until 2026-12-01: ~9 hPa of built-in error at
+        # Belleville against MIX, AIFS and ECMWF (audit A3).
+        "press_hpa": pv.get("sfc_pressure:hPa"),
     }
     levels = []
     for p in _SOUNDING_P_LEVELS:
-        gh = pv.get(f"geopotential_height_{p}hPa:m")
+        gh = pv.get(f"gh_{p}hPa:m")
         if gh is None:
             continue
         levels.append({
@@ -765,7 +779,7 @@ def _build_meteomatics_column(model_id: str, lat: float, lon: float,
 
 
 def fetch_all_model_columns(lat: float, lon: float, launch_time: datetime,
-                             in_conus: bool = True) -> dict:
+                             in_conus: bool = True, routes: tuple = None) -> dict:
     """Fetches surface+pressure-level columns for all 8 scorecard models in
     parallel, routed through each model's best provider (mirrors the routing
     in ensemble_analysis.MODEL_ROUTES).
@@ -782,7 +796,15 @@ def fetch_all_model_columns(lat: float, lon: float, launch_time: datetime,
 
     # Build the fetch plan: (display_name, callable)
     plan: list = []
-    for name in SOUNDING_MODELS:
+    # Catalogue routes (2026-12-01): every model available at the drone's
+    # location, as (key, source, target). Replaces the fixed list when given.
+    if routes:
+        for name, source, target in routes:
+            if source == "meteomatics":
+                plan.append((name, lambda t=target: _build_meteomatics_column(t, lat, lon, launch_time)))
+            elif source == "open-meteo":
+                plan.append((name, lambda t=target: _build_open_meteo_column(t, lat, lon, launch_time)))
+    for name in (() if routes else SOUNDING_MODELS):
         route = MODEL_ROUTES.get(name)
         if route is None:
             continue
@@ -816,7 +838,8 @@ def fetch_all_model_columns(lat: float, lon: float, launch_time: datetime,
 
 
 def verify_sounding_csv(csv_text: str, in_conus: bool = True,
-                        bin_ft: float = DEFAULT_BIN_FT) -> Optional[ProfileVerification]:
+                        bin_ft: float = DEFAULT_BIN_FT,
+                        catalog_ctx: tuple = None) -> Optional[ProfileVerification]:
     """End-to-end convenience: CSV text → full ProfileVerification.
 
     Parses, bins, fetches all model columns at the drone's location/time, and
@@ -830,8 +853,21 @@ def verify_sounding_csv(csv_text: str, in_conus: bool = True,
     if not layers:
         return None
 
+    # catalog_ctx = (meteomatics_creds_or_None, open_meteo_forecast_base),
+    # read on the main thread by the caller. Every catalogue model available
+    # at the DRONE's location is verified (owner decision: track all).
+    _routes = None
+    if catalog_ctx:
+        try:
+            from modules.model_catalog import resolve_all
+            _res = resolve_all(profile.lat, profile.lon, catalog_ctx[0], catalog_ctx[1])
+            _routes = tuple((r["key"], r["primary"][0], r["primary"][1])
+                            for r in _res if r["available"])
+        except Exception as e:
+            logger.warning("Catalogue resolution for sounding failed: %s", e)
     columns = fetch_all_model_columns(
-        profile.lat, profile.lon, profile.launch_time, in_conus=in_conus
+        profile.lat, profile.lon, profile.launch_time, in_conus=in_conus,
+        routes=_routes,
     )
     if not columns:
         # Return a verification with no model scores rather than None, so the
