@@ -298,6 +298,74 @@ def _status_row_html(name: str, status: str, detail: str) -> str:
             f'<span style="color:#9CA3AF;">{detail}</span></div>')
 
 
+def _mm_cell(check: dict | None) -> str:
+    if not check:
+        return "-"
+    stt = check.get("status")
+    return "network" if stt is None else str(stt)
+
+
+def summarise_self_test(report: dict) -> list:
+    """One row per model for the table. Pure function; tested offline."""
+    rows = []
+    for r in report.get("sources", []):
+        tr = r.get("time_range", {})
+        def avail(p):
+            c = tr.get(p)
+            if not c:
+                return "-"
+            return "yes" if c.get("status") == 200 and c.get("max") else f"no ({c.get('status')})"
+        hz = r.get("horizon_72h", {})
+        ds, dm = r.get("data_source", {}), r.get("data_model", {})
+        usable = ds.get("status") == 200 and isinstance(ds.get("value"), (int, float)) \
+            and ds.get("value") not in (-999, -888, -777, -666)
+        rows.append({
+            "Model": f"{r.get('label', '')} ({r.get('source')})",
+            "Usable here": "YES" if usable else "no",
+            "source=": _mm_cell(ds), "model=": _mm_cell(dm),
+            "72 h query": f"{_mm_cell(hz)}; {hz.get('valid_steps', 0)}/{hz.get('steps', 0)} valid",
+            "Last valid": (hz.get("last_valid") or "")[:16],
+            "Run (init)": (r.get("init_date", {}).get("value") or "")[:16],
+            "Weather code": avail("weather_code_1h:idx"),
+            "Weather symbol": avail("weather_symbol_1h:idx"),
+            "Visibility": avail("visibility:m"),
+            "Gusts": avail("wind_gusts_10m_1h:kn"),
+            "120 m wind": avail("wind_speed_120m:kn"),
+        })
+    return rows
+
+
+def render_meteomatics_self_test(st, lat: float, lon: float):
+    """Admin button: run the vendor's own meta checks for every candidate
+    model at this location. Read-only; spends a small number of queries."""
+    st.caption(
+        "Asks Meteomatics directly which models this account can use here, "
+        "which parameters each model serves, how far ahead each runs, and "
+        "which model run is behind the data. About 5 requests per model, "
+        "17 models. Nothing is cached and nothing in the dashboard changes."
+    )
+    if st.button("Run Meteomatics self-test", key="diagws_mm_selftest"):
+        try:
+            from modules.meteomatics_provider import run_meteomatics_self_test
+            with st.spinner("Querying Meteomatics for every candidate model…"):
+                report = run_meteomatics_self_test(lat, lon)
+        except Exception as e:
+            st.error(f"Self-test could not run: {type(e).__name__}: {e}")
+            return
+        if report.get("error"):
+            st.warning(report["error"])
+            return
+        st.markdown(f"**{lat:.4f}, {lon:.4f}** · {report.get('generated_utc')} · "
+                    f"{report.get('elapsed_s')} s")
+        st.dataframe(summarise_self_test(report), hide_index=True, use_container_width=True)
+        with st.expander("Account usage and limits (user_stats_json)"):
+            st.json(report.get("user_stats", {}))
+        import json as _json
+        st.markdown("**Results to send to Claude** (per-model checks only, no account details)")
+        st.code(_json.dumps({k: v for k, v in report.items() if k != "user_stats"},
+                            indent=1, default=str), language="json")
+
+
 def render_workspace(st, lat: float, lon: float):
     """Full diagnostics page. Caller must have already checked is_admin()."""
     st.markdown(
@@ -309,8 +377,12 @@ def render_workspace(st, lat: float, lon: float):
         unsafe_allow_html=True,
     )
 
-    tab_status, tab_audit, tab_ext = st.tabs(
-        ["Live status", "Code audit", "External endpoints"])
+    tab_status, tab_mm, tab_audit, tab_ext = st.tabs(
+        ["Live status", "Meteomatics self-test", "Code audit", "External endpoints"])
+
+    # ---- METEOMATICS SELF-TEST ---------------------------------------------
+    with tab_mm:
+        render_meteomatics_self_test(st, lat, lon)
 
     # ---- LIVE STATUS -------------------------------------------------------
     with tab_status:
