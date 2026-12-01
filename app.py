@@ -2684,31 +2684,36 @@ def _render_light_plan_svg(rows: list, tz_abbr_str: str) -> str:
             f'fill="url(#lpg{i})"/>'
         )
 
-        # Moon up bar (clipped to frame) + moonrise dot + moonset tick
-        if mr is not None or ms is not None:
-            mr_eff = W0 if mr is None else mr
-            ms_eff = W1 if ms is None else ms
-            mrx = xc(clampf(mr_eff, W0, W1))
-            msx = xc(clampf(ms_eff, W0, W1))
-            if msx > mrx:
-                op = ill / 100 * 0.55 + 0.15
+        # Moon up bars: one per up-period in the night (clipped to frame),
+        # dot at a real moonrise, dashed tick at a real moonset in darkness.
+        _ups = r.get("moon_up")
+        if _ups is None:   # cached rows from before the interval fix
+            _ups = ([] if mr is None and ms is None else
+                    [(W0 if mr is None else mr, W1 if ms is None else ms,
+                      mr is not None, ms is not None)])
+        for a, b, rose, sets in _ups:
+            mrx = xc(clampf(a, W0, W1))
+            msx = xc(clampf(b, W0, W1))
+            if msx <= mrx:
+                continue
+            op = ill / 100 * 0.55 + 0.15
+            parts.append(
+                f'<rect x="{mrx:.1f}" y="{y + rowH - 6}" width="{msx - mrx:.1f}" '
+                f'height="3.5" rx="1.75" fill="#EADfae" opacity="{op:.2f}"/>'
+            )
+            if rose and W0 <= a <= W1:
+                rad = 2.2 + ill / 100 * 3
+                dot_op = ill / 100 * 0.6 + 0.3
                 parts.append(
-                    f'<rect x="{mrx:.1f}" y="{y + rowH - 6}" width="{msx - mrx:.1f}" '
-                    f'height="3.5" rx="1.75" fill="#EADfae" opacity="{op:.2f}"/>'
+                    f'<circle cx="{mrx:.1f}" cy="{y + rowH - 4.25}" '
+                    f'r="{rad:.1f}" fill="#EADfae" opacity="{dot_op:.2f}"/>'
                 )
-                if mr is not None and W0 <= mr <= W1:
-                    rad = 2.2 + ill / 100 * 3
-                    dot_op = ill / 100 * 0.6 + 0.3
-                    parts.append(
-                        f'<circle cx="{mrx:.1f}" cy="{y + rowH - 4.25}" '
-                        f'r="{rad:.1f}" fill="#EADfae" opacity="{dot_op:.2f}"/>'
-                    )
-                if ms is not None and ll is not None and fl is not None and ll < ms < fl:
-                    parts.append(
-                        f'<line x1="{msx:.1f}" y1="{y + 2}" x2="{msx:.1f}" '
-                        f'y2="{y + rowH - 2}" stroke="#EADfae" stroke-width="1" '
-                        f'stroke-dasharray="2 2" opacity="0.4"/>'
-                    )
+            if sets and W0 <= b <= W1 and ll is not None and fl is not None and ll < b < fl:
+                parts.append(
+                    f'<line x1="{msx:.1f}" y1="{y + 2}" x2="{msx:.1f}" '
+                    f'y2="{y + rowH - 2}" stroke="#EADfae" stroke-width="1" '
+                    f'stroke-dasharray="2 2" opacity="0.4"/>'
+                )
 
         # Day labels (left margin)
         parts.append(
