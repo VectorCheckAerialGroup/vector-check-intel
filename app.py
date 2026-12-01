@@ -21,7 +21,7 @@ from modules.visualizations import plot_convective_profile
 from modules.sounding import extract_high_res_profile, render_sounding_plotly
 from modules.telemetry      import log_action
 from modules.astronomy      import get_astronomical_data, get_light_planning_window
-from modules.space_weather  import get_kp_index
+from modules.space_weather  import get_kp_index, get_space_weather_brief
 from modules.climate_ingest import get_climate_context
 from modules.ensemble_analysis import (
     fetch_all_models, compute_ensemble_blocks,
@@ -802,6 +802,12 @@ def fetch_weather_payload(fetch_lat: float, fetch_lon: float, model_label: str) 
 @st.cache_data(ttl=900)
 def fetch_metar_taf(fetch_icao: str) -> tuple:
     return get_aviation_weather(fetch_icao)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_space_brief_cached(b_lat: float, b_lon: float) -> dict:
+    """Full NOAA SWPC brief for the site (advisory). 10-minute cache."""
+    return get_space_weather_brief(b_lat, b_lon)
 
 
 @st.cache_data(ttl=10800)
@@ -2757,6 +2763,121 @@ st.markdown(f"""
     </div>
 </div>
 """, unsafe_allow_html=True)
+
+# ---- Full NOAA SWPC picture (2026-12-01) -----------------------------------
+# Advisory only (owner decision): nothing below changes the Impact Matrix.
+try:
+    _swb = fetch_space_brief_cached(round(lat, 2), round(lon, 2))
+except Exception as _swb_err:
+    _swb = {"_error": f"{type(_swb_err).__name__}: {_swb_err}"}
+
+
+def _sw_cell(label: str, value: str, sub: str = "", colour: str = "#D1D5DB") -> str:
+    return (f'<div style="background:#1B1E23;border:1px solid #2A3038;border-radius:4px;'
+            f'padding:8px 10px;min-width:150px;flex:1;">'
+            f'<div style="font-size:0.66rem;color:#8E949E;text-transform:uppercase;'
+            f'letter-spacing:0.4px;">{label}</div>'
+            f'<div style="font-size:1.0rem;font-weight:600;color:{colour};margin-top:2px;">{value}</div>'
+            f'<div style="font-size:0.66rem;color:#6B7280;margin-top:2px;">{sub}</div></div>')
+
+
+def _sw_na(sec: dict) -> str:
+    return "unavailable: " + str((sec or {}).get("error") or "no data")[:80]
+
+
+def _fmt(v, nd=1, unit=""):
+    return "N/A" if v is None else f"{v:.{nd}f}{unit}"
+
+
+if _swb.get("_error"):
+    st.caption(f"Extended space weather unavailable: {_swb['_error']}")
+else:
+    _cells = []
+    # NOAA scales
+    _sc = _swb.get("scales") or {}
+    if _sc.get("ok"):
+        _now = next((d for d in _sc["days"] if d["slot"] == "now"), {})
+        _ahead = [d for d in _sc["days"] if d["slot"] != "now"]
+        _gmax = max([int(d["G"]) for d in _ahead if str(d.get("G") or "").isdigit()] or [0])
+        _rmin = max([int(d["R_minor_prob"]) for d in _ahead if str(d.get("R_minor_prob") or "").isdigit()] or [0])
+        _sprob = max([int(d["S_prob"]) for d in _ahead if str(d.get("S_prob") or "").isdigit()] or [0])
+        _hot = any(str(_now.get(k) or "0") not in ("0", "") for k in ("G", "S", "R"))
+        _cells.append(_sw_cell("NOAA scales now",
+                               f"G{_now.get('G') or 0} · S{_now.get('S') or 0} · R{_now.get('R') or 0}",
+                               f"next 3 days: G{_gmax} max · R1-2 {_rmin}% · S1+ {_sprob}%",
+                               "#ff4b4b" if _hot else "#D1D5DB"))
+    else:
+        _cells.append(_sw_cell("NOAA scales", "N/A", _sw_na(_sc)))
+    # Kp
+    _kp = _swb.get("kp") or {}
+    if _kp.get("ok"):
+        _cells.append(_sw_cell("Kp now (1-min est.)", _fmt(_kp.get("kp_1m"), 2),
+                               f"last 3 h {_fmt(_kp.get('kp_3h'), 2)} · model next hour "
+                               f"{_fmt(_kp.get('kp_geospace'), 1)}"))
+        _cells.append(_sw_cell("Kp forecast max", f"{_fmt(_kp.get('kp_fc_max_24h'), 1)} / "
+                               f"{_fmt(_kp.get('kp_fc_max_72h'), 1)}", "next 24 h / 72 h"))
+    else:
+        _cells.append(_sw_cell("Kp", "N/A", _sw_na(_kp)))
+    # Solar wind
+    _sw = _swb.get("solar_wind") or {}
+    if _sw.get("ok"):
+        _bz30 = _sw.get("bz_30min_mean")
+        _south = _bz30 is not None and _bz30 <= -5
+        _cells.append(_sw_cell("Solar wind at L1 (Bz)", f"{_fmt(_sw.get('bz'), 1, ' nT')}",
+                               f"30-min mean {_fmt(_bz30, 1, ' nT')} · {_fmt(_sw.get('speed'), 0, ' km/s')} · "
+                               f"{_fmt(_sw.get('density'), 1, ' p/cc')}"
+                               + (" · sustained southward: activity may rise in 30-60 min" if _south else ""),
+                               "#E58E26" if _south else "#D1D5DB"))
+    else:
+        _cells.append(_sw_cell("Solar wind", "N/A", _sw_na(_sw)))
+    # Dst
+    _dst = _swb.get("dst") or {}
+    _cells.append(_sw_cell("Dst", _fmt(_dst.get("dst"), 0, " nT") if _dst.get("ok") else "N/A",
+                           (f"model next hour {_fmt(_dst.get('dst_geospace'), 0, ' nT')}"
+                            if _dst.get("ok") else _sw_na(_dst))))
+    # GNSS: TEC
+    _tec = _swb.get("tec") or {}
+    _cells.append(_sw_cell("Ionosphere TEC (GNSS)",
+                           f"{_fmt(_tec.get('tec'), 1, ' TECU')}" if _tec.get("ok") else "N/A",
+                           (f"anomaly {_fmt(_tec.get('anomaly'), 1, ' TECU')} · GloTEC "
+                            f"{(_tec.get('time') or '')[11:16]}Z · not yet calibrated to GNSS error"
+                            if _tec.get("ok") else _sw_na(_tec))))
+    # Aurora
+    _au = _swb.get("aurora") or {}
+    _cells.append(_sw_cell("Aurora probability", f"{_au.get('probability_pct')}%" if _au.get("ok") else "N/A",
+                           (f"OVATION, valid {(_au.get('forecast_time') or '')[11:16]}Z"
+                            if _au.get("ok") else _sw_na(_au))))
+    # Radio / radiation
+    _rr = _swb.get("radiation_radio") or {}
+    if _rr.get("ok"):
+        _p10 = _rr.get("protons_10mev_pfu")
+        _cells.append(_sw_cell("X-ray (radio blackout)", str(_rr.get("xray_class") or "N/A"),
+                               f"last flare peak {_rr.get('last_flare_max_class') or 'N/A'} · F10.7 "
+                               f"{_fmt(_rr.get('f107'), 0)}"))
+        _cells.append(_sw_cell("Protons ≥10 MeV", _fmt(_p10, 2, " pfu"),
+                               "S1 radiation storm begins at 10 pfu",
+                               "#ff4b4b" if (_p10 or 0) >= 10 else "#D1D5DB"))
+    else:
+        _cells.append(_sw_cell("Radio / radiation", "N/A", _sw_na(_rr)))
+
+    st.markdown('<div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;">'
+                + "".join(_cells) + "</div>", unsafe_allow_html=True)
+
+    _al = _swb.get("alerts") or {}
+    _ic = _swb.get("icao") or {}
+    with st.expander(f"NOAA SWPC messages, last 24 h ({len(_al.get('items') or [])})"
+                     + (f" · ICAO advisories: {_ic.get('count')}" if _ic.get("ok") else "")):
+        if not _al.get("ok"):
+            st.caption(_sw_na(_al))
+        elif not _al.get("items"):
+            st.caption("No SWPC alerts, warnings or watches in the last 24 hours.")
+        else:
+            for _a in _al["items"]:
+                st.markdown(f"`{_a['time']}` **{_a['code']}**  {_a['headline']}")
+        if _ic.get("ok") and _ic.get("count"):
+            st.json(_ic.get("items"))
+    st.caption("Source: NOAA SWPC, refreshed every 10 min. Advisory only: these "
+               "values do not change the Go/No-Go.")
 
 st.divider()
 
