@@ -133,19 +133,23 @@ def _mm_fetch_json(url: str, timeout: float = DEFAULT_TIMEOUT_S,
 # MODEL CATALOG
 # =============================================================================
 # Each entry: Meteomatics `model=` value
-METEOMATICS_MODELS = {
-    "mix":            "mix",            # Meteomatics proprietary blend (best 0-24h)
-    "ecmwf-ifs":      "ecmwf-ifs",      # ECMWF IFS deterministic
-    "ecmwf-aifs":     "ecmwf-aifs",     # ECMWF AI-driven model
-    "ecmwf-ens":      "ecmwf-ens",      # ECMWF ensemble (mean)
-    "ncep-gfs":       "ncep-gfs",       # NCEP GFS global
-    "dwd-icon":       "dwd-icon",       # DWD ICON global
-    "dwd-icon-eu":    "dwd-icon-eu",    # DWD ICON-EU regional
-    "dwd-icon-d2":    "dwd-icon-d2",    # DWD ICON-D2 (Germany 2km)
-    "ncep-hrrr":      "ncep-hrrr",      # NCEP HRRR (CONUS 3km)
-    "ukmo-euro4":     "ukmo-euro4",     # UKMO Euro4 (Europe regional)
-    "mf-arome":       "mf-arome",       # Meteo-France AROME (France 1.3km)
+# Vendor IDs from Meteomatics "Models and Data Sources" (2026-12-01). The
+# previous list held "dwd-icon" and "ukmo-euro4", which the API rejects
+# ("couldn't parse ... as a source", self-test 2026-12-01). Which of these
+# the VCAG licence grants is decided by model_catalog's live probe.
+# Published lead times shorter than ARMS' 72 h request (vendor docs).
+MM_MAX_LEAD_HOURS = {
+    "mm-us1k": 48, "ncep-hrrr": 48, "dwd-icon-d2": 45, "mf-arome": 51,
 }
+
+METEOMATICS_MODELS = {m: m for m in (
+    "mix", "mm-us1k", "mm-euro1k",
+    "ecmwf-ifs", "ecmwf-aifs", "ecmwf-ens",
+    "ncep-gfs", "ncep-hrrr", "cmc-gem",
+    "dwd-icon-global", "dwd-icon-eu", "dwd-icon-d2",
+    "mf-arome", "ukmo-um10",
+    "ai-graphcast-ecmwf-ifs", "ai-fourcast-ecmwf-ifs",
+)}
 
 
 # =============================================================================
@@ -959,7 +963,9 @@ def _fetch_one_batch(
     response.
     """
     param_str = ",".join(mm_params)
-    url = f"{METEOMATICS_BASE}/{validdate}/{param_str}/{lat:.4f},{lon:.4f}/json?model={model_id}"
+    # source= is the documented selector; verified equal to model= for MIX
+    # on the VCAG account by the 2026-12-01 self-test.
+    url = f"{METEOMATICS_BASE}/{validdate}/{param_str}/{lat:.4f},{lon:.4f}/json?source={model_id}"
     try:
         # can_trip=False: a single batch must NEVER open the circuit while the
         # other batches of the SAME forecast are still in flight. Previously
@@ -1033,6 +1039,12 @@ def fetch_meteomatics_forecast(
             "message": f"Unknown Meteomatics model: {model}",
             "_provider": "meteomatics",
         }
+
+    # Never ask past a model's published lead time (Meteomatics "Models and
+    # Data Sources"). Asking 72 h of a 48 h model risks a whole-request 404
+    # (docs: 404 = temporal availability), which the bisection would then
+    # misread as every parameter being unsupported at this site.
+    hours_ahead = min(hours_ahead, MM_MAX_LEAD_HOURS.get(model, hours_ahead))
 
     # Build validdate range — hourly steps. Round start to top of current hour
     # so cache keys are stable within a clock hour.
