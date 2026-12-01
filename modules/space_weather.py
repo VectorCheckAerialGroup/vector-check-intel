@@ -387,14 +387,23 @@ def _glotec(lat, lon):
     has no calibrated GNSS-error threshold for it yet."""
     idx, err = _swpc("products/glotec/geojson_2d_urt.json")
     if err or not isinstance(idx, list) or not idx:
-        return {"ok": False, "error": err or "empty GloTEC index"}
-    latest = max((r for r in idx if isinstance(r, dict) and r.get("url")),
-                 key=lambda r: r.get("time_tag", ""), default=None)
-    if not latest:
+        return {"ok": False, "error": "GloTEC index: " + ((err or "empty").split(" (url:")[0])}
+    files = sorted((r for r in idx if isinstance(r, dict) and r.get("url")),
+                   key=lambda r: r.get("time_tag", ""), reverse=True)
+    if not files:
         return {"ok": False, "error": "no GloTEC file listed"}
-    g, err = _swpc(latest["url"].lstrip("/"), timeout=20)
-    if err or not isinstance(g, dict):
-        return {"ok": False, "error": err or "bad GloTEC file"}
+    # The index can list a map before the file is readable (403/404 for a few
+    # minutes). Walk back through the newest few; maps are 10 minutes apart.
+    g, latest, errs = None, None, []
+    for cand in files[:4]:
+        g, err = _swpc(cand["url"].lstrip("/"), timeout=20)
+        if not err and isinstance(g, dict):
+            latest = cand
+            break
+        errs.append(f"{cand['url'].rsplit('/', 1)[-1]}: {(err or 'bad file').split(' (url:')[0]}")
+        g = None
+    if g is None:
+        return {"ok": False, "error": "GloTEC maps unreadable: " + "; ".join(errs)}
     pts = []
     for f in g.get("features") or []:
         try:
@@ -407,7 +416,8 @@ def _glotec(lat, lon):
     if not n or n[2] is None:
         return {"ok": False, "error": "no TEC at a grid point near the site"}
     return {"ok": True, "tec": round(n[2], 1), "anomaly": None if n[3] is None else round(n[3], 1),
-            "quality_flag": n[4], "grid_point": [n[1], n[0]], "time": latest.get("time_tag")}
+            "quality_flag": n[4], "grid_point": [n[1], n[0]], "time": latest.get("time_tag"),
+            "fallback_steps": len(errs)}
 
 
 def _aurora(lat, lon):
