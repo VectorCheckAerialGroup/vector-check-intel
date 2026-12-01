@@ -290,7 +290,7 @@ def _fetch_model_history_meteomatics(model: str, lat: float, lon: float,
     except (ImportError, KeyError):
         pass
     param_str = ",".join(mm_params)
-    url = f"{METEOMATICS_BASE}/{validdate}/{param_str}/{lat:.4f},{lon:.4f}/json?model={model_id}"
+    url = f"{METEOMATICS_BASE}/{validdate}/{param_str}/{lat:.4f},{lon:.4f}/json?source={model_id}"
 
     try:
         from modules.http_client import fetch_json as _fetch_json, HttpFetchError as _HttpFetchError
@@ -1517,51 +1517,39 @@ def compute_rolling_mae(
     return out
 
 
-def _composite_score(mae_dict: dict) -> float:
-    """Computes a weighted composite error score for ranking.
+COMPOSITE_WEIGHTS = {
+    "wind_mae_kt": 3.0,        # primary hazard
+    "gust_mae_kt": 2.0,        # excursion driver
+    "dir_mae_deg": 0.05,       # per degree
+    "temp_mae_c": 1.0,
+    "pressure_mae_hpa": 0.5,
+    "rh_mae_pct": 0.05,        # per percent
+    "vis_mae_sm": 0.5,         # per statute mile
+}
+_COMPOSITE_FULL_WEIGHT = sum(COMPOSITE_WEIGHTS.values())
 
-    Lower is better. Weights reflect operational impact for UAS operations:
-        wind     × 3.0  (primary hazard)
-        gust     × 2.0  (excursion-driver)
-        dir      × 0.05 (per degree, capped influence)
-        temp     × 1.0
-        pressure × 0.5
-        rh       × 0.05 (per percent)
-        vis      × 0.5  (per statute mile)
+
+def _composite_score(mae_dict: dict) -> float:
+    """Weighted composite error for ranking. Lower is better.
+
+    Weighted MEAN over the variables the model was actually scored on,
+    rescaled to the full weight sum so magnitudes stay comparable with the
+    old score. Fixed 2026-12-01 (audit E1): the old weighted SUM simply
+    skipped missing variables, so a model with no gust or visibility to score
+    came out ahead of a better model that had them. The composite now drives
+    which models are featured, so that bias would have chosen the panel.
 
     Returns infinity if no wind MAE is available (model can't be ranked).
     """
-    w = mae_dict.get("wind_mae_kt")
-    if w is None:
+    if mae_dict.get("wind_mae_kt") is None:
         return float("inf")
-
-    score = w * 3.0  # wind weighted x3
-
-    g = mae_dict.get("gust_mae_kt")
-    if g is not None:
-        score += g * 2.0
-
-    d = mae_dict.get("dir_mae_deg")
-    if d is not None:
-        score += d * 0.05
-
-    t = mae_dict.get("temp_mae_c")
-    if t is not None:
-        score += t * 1.0
-
-    p = mae_dict.get("pressure_mae_hpa")
-    if p is not None:
-        score += p * 0.5
-
-    rh = mae_dict.get("rh_mae_pct")
-    if rh is not None:
-        score += rh * 0.05
-
-    v = mae_dict.get("vis_mae_sm")
-    if v is not None:
-        score += v * 0.5
-
-    return score
+    num = den = 0.0
+    for k, w in COMPOSITE_WEIGHTS.items():
+        v = mae_dict.get(k)
+        if v is not None:
+            num += w * float(v)
+            den += w
+    return num / den * _COMPOSITE_FULL_WEIGHT
 
 
 # =============================================================================
@@ -1575,6 +1563,7 @@ def compute_performance_scorecard(
     sb_client=None,
     synoptic_token: str = None,
     mesonet_radius_km: float = 75.0,
+    candidates: tuple = None,
 ) -> dict:
     """Produces the complete performance scorecard for all active models.
 
@@ -1804,6 +1793,12 @@ def compute_performance_scorecard(
     ]
     if _has_regional:
         all_candidate_models.insert(0, (regional_name, regional_url, True))
+    # Catalogue-driven candidates (2026-12-01): every model available at this
+    # site, as (key, endpoint) where endpoint is an Open-Meteo URL or
+    # "meteomatics://<id>". Replaces the fixed list above when supplied.
+    if candidates:
+        all_candidate_models = [(k, url, True) for k, url in candidates]
+        _mm_in_scorecard = False      # the catalogue already decided providers
     # Meteomatics-only models — surface only when credentials configured
     if _mm_in_scorecard:
         if "MIX" in MODEL_ENDPOINTS:
