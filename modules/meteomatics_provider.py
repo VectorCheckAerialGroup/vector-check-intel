@@ -296,9 +296,12 @@ def _below_ground_levels(lat: float, lon: float) -> list:
         elev = _ELEV_CACHE[key]
     else:
         try:
-            elev = float(fetch_meteomatics_elevation(lat, lon))
+            elev = fetch_meteomatics_elevation(lat, lon)
         except Exception:
-            elev = 0.0
+            elev = None
+        if elev is None:
+            return []          # unknown: request everything, cache nothing
+        elev = float(elev)
         _ELEV_CACHE[key] = elev
     if elev <= 150.0:          # near sea level — every standard level is valid
         return []
@@ -431,17 +434,20 @@ def has_credentials() -> bool:
 _ELEVATION_CACHE: dict = {}
 
 
-def fetch_meteomatics_elevation(lat: float, lon: float) -> float:
+def fetch_meteomatics_elevation(lat: float, lon: float):
     """Returns ground elevation in metres at (lat, lon) using Meteomatics'
     `elevation:m` parameter. Costs 1 quota unit per unique location.
     Cached at module level so each (lat, lon) is only queried once per
     process lifetime.
 
-    Returns 0.0 on any failure — defensive callers handle that as sea level.
+    Returns None on any failure, and a failure is NEVER cached (2026-12-01).
+    Before, a failed lookup stored 0.0 for the life of the process: the site
+    read as sea level and every AGL height on Meteomatics models became MSL
+    until a restart.
     """
     creds = _get_credentials()
     if creds is None:
-        return 0.0
+        return None
     key = (round(lat, 2), round(lon, 2))
     if key in _ELEVATION_CACHE:
         return _ELEVATION_CACHE[key]
@@ -457,14 +463,15 @@ def fetch_meteomatics_elevation(lat: float, lon: float) -> float:
             dates = data[0]["coordinates"][0].get("dates") or []
             if dates:
                 val = dates[0].get("value")
-                if isinstance(val, (int, float)):
+                if isinstance(val, (int, float)) and val not in MM_RESERVED_VALUES:
                     elev = float(val)
                     _ELEVATION_CACHE[key] = elev
                     return elev
     except HttpFetchError as e:
         logger.info("Meteomatics elevation fetch failed for (%s, %s): %s", lat, lon, e)
-    _ELEVATION_CACHE[key] = 0.0
-    return 0.0
+    except Exception as e:                                  # circuit open, etc.
+        logger.info("Meteomatics elevation unavailable for (%s, %s): %s", lat, lon, e)
+    return None
 
 
 # =============================================================================
@@ -1090,8 +1097,10 @@ def fetch_meteomatics_forecast(
     # 404 is deterministic (parameter genuinely not served for this model at
     # this location) — retrying it just burns quota. Only transient classes
     # (network/5xx/429) are worth a second attempt.
+    # 429 is "limits of license reached" (Meteomatics docs): retrying it a
+    # third of a second later only spends more of the contract budget.
     _failed_idx = [i for i, r in enumerate(results)
-                   if r.get("_batch_error") and r.get("status") != 404]
+                   if r.get("_batch_error") and r.get("status") not in (404, 429)]
     if _failed_idx and len(_failed_idx) < len(batches):
         logger.info("Meteomatics: retrying %d/%d failed batches sequentially",
                     len(_failed_idx), len(batches))
@@ -1145,18 +1154,21 @@ def fetch_meteomatics_forecast(
             if status == 401:
                 msg = "Meteomatics authentication failed — credentials may be invalid or expired."
             elif status == 402:
-                msg = "Meteomatics quota exceeded — daily parameter-locations budget hit."
+                msg = ("Meteomatics answered HTTP 402 Payment Required: account or "
+                       "licence state. Check the subscription.")
             elif status == 403:
                 # Reword to be specific about the trial-cap case since that's
                 # the most likely 403 with batching in place.
                 msg = (f"Meteomatics rejected the request (HTTP 403): {msg}. "
                        "Verify the subscription tier supports the requested data.")
             elif status == 429:
-                msg = "Meteomatics rate limited — too many requests per minute."
+                msg = ("Meteomatics answered HTTP 429: limits of the licence reached "
+                       "(contract query budget). Check usage in Diagnostics.")
             elif status == 404:
-                msg = ("Meteomatics does not serve the requested parameters for "
-                       f"model '{model_id}' at {lat:.3f},{lon:.3f}. This is a data "
-                       "coverage limit, not a service outage.")
+                msg = ("Meteomatics answered HTTP 404 for model "
+                       f"'{model_id}' at {lat:.3f},{lon:.3f}: temporal or spatial "
+                       "availability of the model (time range, domain or "
+                       "parameter). The service is up.")
             elif status and 500 <= status < 600:
                 msg = f"Meteomatics server error (HTTP {status}) — service may be degraded."
             logger.warning("Meteomatics batch failed after retry: %s", msg)
@@ -1221,6 +1233,20 @@ def fetch_meteomatics_forecast(
             }
         translated["_partial_params"] = sorted(set(_dropped_params))
     return translated
+
+
+# Meteomatics reserved values (docs, "Reserved Values"): -999 data not
+# available, -888 / -777 parameter-specific, -666 data not applicable. Before
+# 2026-12-01 the forecast translator passed them through as data, so a -999
+# wind read as a real (calm-side) value and never reached the NO DATA gate.
+MM_RESERVED_VALUES = (-999, -888, -777, -666)
+
+
+def _clean_reserved(v):
+    """None for a Meteomatics reserved value, otherwise the value unchanged."""
+    if isinstance(v, (int, float)) and v in MM_RESERVED_VALUES:
+        return None
+    return v
 
 
 def _translate_to_open_meteo_shape(payload: dict, om_names: list[str]) -> dict:
@@ -1315,7 +1341,8 @@ def _translate_to_open_meteo_shape(payload: dict, om_names: list[str]) -> dict:
         else:
             # Map dates to indices in our master time list. They should be
             # parallel by construction but be defensive.
-            values_by_time = {_normalize_time(d["date"]): d.get("value") for d in dates_arr}
+            values_by_time = {_normalize_time(d["date"]): _clean_reserved(d.get("value"))
+                              for d in dates_arr}
             hourly[om_name] = [values_by_time.get(t) for t in times_normalized]
 
             # Translate weather symbol to WMO
@@ -1374,3 +1401,179 @@ def _extract_run_info(payload: dict) -> dict:
     except (ValueError, TypeError) as e:
         logger.debug("Meteomatics run-info parse failed: %s", e)
         return {}
+
+
+# =============================================================================
+# SELF-TEST (2026-12-01) — read-only, admin-triggered from Diagnostics
+# =============================================================================
+# ARMS cannot know from documentation which models the VCAG contract includes,
+# which parameters each model serves, or how far ahead each model runs. The
+# vendor documents meta requests that answer exactly that:
+#   get_time_range?source=<id>&parameters=<list>  -> per-parameter min/max date
+#   get_init_date?source=<id>&valid_date=<t>&parameters=<p> -> model run time
+#   user_stats_json                                -> usage and contract limits
+# plus a tiny data query per model. The self-test runs them for every
+# candidate model and reports raw HTTP status and Meteomatics' own message, so
+# routing decisions are made from the account's real answers, not guesses.
+#
+# It never touches the circuit breaker or any cache, and it is only ever run
+# from the Diagnostics button.
+
+# (source id, label). Vendor IDs from "Models and Data Sources". The last two
+# are the IDs ARMS has been sending; included to confirm they are not valid.
+MM_SELFTEST_SOURCES = [
+    ("mix", "Meteomatics MIX"),
+    ("mm-us1k", "US1k (Meteomatics 1 km)"),
+    ("mm-euro1k", "EURO1k (Meteomatics 1 km)"),
+    ("ncep-hrrr", "HRRR"),
+    ("ncep-gfs", "GFS"),
+    ("ecmwf-ifs", "ECMWF IFS"),
+    ("ecmwf-aifs", "ECMWF AIFS"),
+    ("cmc-gem", "GEM Global"),
+    ("dwd-icon-global", "ICON Global"),
+    ("dwd-icon-eu", "ICON-EU"),
+    ("dwd-icon-d2", "ICON-D2"),
+    ("mf-arome", "AROME"),
+    ("ukmo-um10", "UKMO UM 10 km"),
+    ("ai-graphcast-ecmwf-ifs", "GraphCast"),
+    ("ai-fourcast-ecmwf-ifs", "FourCastNet"),
+    ("dwd-icon", "legacy ID in ARMS"),
+    ("ukmo-euro4", "legacy ID in ARMS"),
+]
+
+# Ten parameters (one query's cap): the core, plus the products ARMS needs
+# that raw models may not carry.
+MM_SELFTEST_PARAMS = [
+    "t_2m:C", "wind_speed_10m:kn", "wind_gusts_10m_1h:kn", "wind_speed_120m:kn",
+    "weather_code_1h:idx", "weather_symbol_1h:idx", "visibility:m",
+    "precip_1h:mm", "sfc_pressure:hPa", "gh_850hPa:m",
+]
+
+
+def _selftest_get(path: str, creds: tuple, timeout: float = 30.0) -> dict:
+    """One authenticated GET, no retry, no breaker, no cache.
+    Returns {"status", "ms", "body"} with the body truncated for display."""
+    import base64
+    import urllib.request
+    import urllib.error
+    url = f"{METEOMATICS_BASE}/{path}"
+    auth = base64.b64encode(f"{creds[0]}:{creds[1]}".encode()).decode()
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Basic {auth}", "User-Agent": "VectorCheck-ARMS-selftest/1.0"})
+    t0 = _time.time()
+    try:
+        with _MM_GATE:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                body = r.read().decode("utf-8", errors="replace")
+                return {"status": r.status, "ms": int((_time.time() - t0) * 1000), "body": body}
+    except urllib.error.HTTPError as e:
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        return {"status": e.code, "ms": int((_time.time() - t0) * 1000), "body": body}
+    except Exception as e:
+        return {"status": None, "ms": int((_time.time() - t0) * 1000), "body": f"network: {e}"}
+
+
+def _selftest_series(body: str) -> list:
+    """Values from a single-parameter JSON timeseries body, or []."""
+    import json as _json
+    try:
+        data = _json.loads(body).get("data") or []
+        return [(d.get("date"), d.get("value")) for d in data[0]["coordinates"][0]["dates"]]
+    except Exception:
+        return []
+
+
+def _selftest_csv_rows(body: str) -> list:
+    """Rows of a semicolon CSV meta reply, header dropped."""
+    lines = [ln.strip() for ln in (body or "").splitlines() if ln.strip()]
+    return [ln.split(";") for ln in lines[1:]]
+
+
+def selftest_one_source(source: str, lat: float, lon: float, creds: tuple) -> dict:
+    """Runs every check for one model. Never raises."""
+    now = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    t_now = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    t_end = (now + timedelta(hours=72)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    loc = f"{lat:.4f},{lon:.4f}"
+    out = {"source": source}
+    try:
+        # 1-2. Licence + spatial coverage, with source= and with model=.
+        for key, sel in (("data_source", "source"), ("data_model", "model")):
+            r = _selftest_get(f"{t_now}/t_2m:C/{loc}/json?{sel}={source}", creds)
+            vals = _selftest_series(r["body"]) if r["status"] == 200 else []
+            out[key] = {"status": r["status"], "ms": r["ms"],
+                        "value": vals[0][1] if vals else None,
+                        "msg": "" if r["status"] == 200 else r["body"][:200]}
+        # A licence/auth refusal answers everything below too: stop here
+        # rather than spend a dozen more requests on the same answer.
+        if out["data_source"]["status"] in (401, 402, 403) and \
+                out["data_model"]["status"] in (401, 402, 403):
+            out["skipped"] = "not licensed or not authorised on this account"
+            return out
+        # 3. Horizon: what does 72 h return? 200 / 206 / 404, and how far data goes.
+        r = _selftest_get(f"{t_now}--{t_end}:PT1H/t_2m:C/{loc}/json?source={source}", creds)
+        vals = _selftest_series(r["body"]) if r["status"] in (200, 206) else []
+        good = [d for d, v in vals if isinstance(v, (int, float)) and v not in MM_RESERVED_VALUES]
+        out["horizon_72h"] = {"status": r["status"], "steps": len(vals),
+                              "valid_steps": len(good),
+                              "reserved_steps": len(vals) - len(good),
+                              "last_valid": good[-1] if good else None,
+                              "msg": "" if r["status"] in (200, 206) else r["body"][:200]}
+        # 4. Per-parameter availability via get_time_range (all ten at once,
+        #    then one at a time if the combined request is refused).
+        params = ",".join(MM_SELFTEST_PARAMS)
+        r = _selftest_get(f"get_time_range?source={source}&parameters={params}", creds)
+        ranges = {}
+        if r["status"] == 200:
+            for row in _selftest_csv_rows(r["body"]):
+                if len(row) >= 3:
+                    ranges[row[0]] = {"status": 200, "min": row[1], "max": row[2]}
+            out["time_range_mode"] = "combined"
+        else:
+            out["time_range_mode"] = f"per-parameter (combined HTTP {r['status']})"
+            for p in MM_SELFTEST_PARAMS:
+                rp = _selftest_get(f"get_time_range?source={source}&parameters={p}", creds)
+                rows = _selftest_csv_rows(rp["body"]) if rp["status"] == 200 else []
+                if rows and len(rows[0]) >= 3:
+                    ranges[p] = {"status": 200, "min": rows[0][1], "max": rows[0][2]}
+                else:
+                    ranges[p] = {"status": rp["status"], "msg": rp["body"][:120]}
+        out["time_range"] = ranges
+        # 5. Real model run behind the data.
+        r = _selftest_get(f"get_init_date?source={source}&valid_date={t_now}&parameters=t_2m:C", creds)
+        rows = _selftest_csv_rows(r["body"]) if r["status"] == 200 else []
+        out["init_date"] = {"status": r["status"],
+                            "value": rows[0][1] if rows and len(rows[0]) > 1 else None,
+                            "msg": "" if r["status"] == 200 else r["body"][:160]}
+    except Exception as e:                                   # never propagate
+        out["exception"] = f"{type(e).__name__}: {e}"
+    return out
+
+
+def run_meteomatics_self_test(lat: float, lon: float) -> dict:
+    """Full self-test at one location. Read-only; admin button only."""
+    from concurrent.futures import ThreadPoolExecutor
+    creds = _get_credentials()
+    if creds is None:
+        return {"error": "no Meteomatics credentials configured"}
+    t0 = _time.time()
+    report = {"generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%MZ"),
+              "location": [round(lat, 4), round(lon, 4)]}
+    us = _selftest_get("user_stats_json", creds)
+    try:
+        import json as _json
+        report["user_stats"] = _json.loads(us["body"]) if us["status"] == 200 else {
+            "status": us["status"], "msg": us["body"][:200]}
+    except Exception:
+        report["user_stats"] = {"status": us["status"], "msg": us["body"][:200]}
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        report["sources"] = list(ex.map(
+            lambda s: selftest_one_source(s[0], lat, lon, creds), MM_SELFTEST_SOURCES))
+    labels = dict(MM_SELFTEST_SOURCES)
+    for row in report["sources"]:
+        row["label"] = labels.get(row["source"], "")
+    report["elapsed_s"] = round(_time.time() - t0, 1)
+    return report
