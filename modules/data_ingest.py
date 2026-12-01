@@ -42,7 +42,11 @@ def get_model_run_info(model_url: str, model_id: str = None) -> dict:
     }
 
     meta_url = None
-    if model_id:
+    if model_id and model_id.lower().startswith("om:"):
+        # Catalogue models name their Open-Meteo metadata domain directly
+        # (model_catalog.ModelSpec.om_meta), e.g. "om:ncep_rrfs_conus".
+        meta_url = append_apikey(f"{_base}/data/{model_id[3:]}/static/meta.json")
+    elif model_id:
         meta_url = id_map.get(model_id.lower())
 
     if meta_url is None:
