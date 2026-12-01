@@ -335,6 +335,48 @@ def summarise_self_test(report: dict) -> list:
     return rows
 
 
+def render_model_availability(st, lat: float, lon: float):
+    """What the model catalogue resolved at this site: one row per model,
+    the answer from each provider, and who serves it. Read-only, except the
+    re-probe button, which clears the probe cache so the next page load asks
+    both providers again (use after a licence change)."""
+    try:
+        from modules import model_catalog as cat
+        from modules.meteomatics_provider import has_credentials, _get_credentials
+        from modules.open_meteo_endpoints import build_url, has_paid_subscription
+    except ImportError as e:
+        st.warning(f"Model catalogue unavailable: {e}")
+        return
+    st.markdown("**Model availability at this site**")
+    st.caption(
+        f"Meteomatics credentials: {'yes' if has_credentials() else 'no'} · "
+        f"Open-Meteo: {'paid customer API' if has_paid_subscription() else 'free API'} · "
+        "probes cached 24 h when a model answers, 6 h when refused.")
+    if st.button("Re-probe all models now", key="diagws_reprobe"):
+        cat.clear_probe_cache()
+        try:
+            st.cache_data.clear()
+        except Exception:
+            pass
+        st.success("Probe cache cleared. Reload the Dashboard to re-check every model.")
+    try:
+        rows = cat.resolve_all(lat, lon, _get_credentials() if has_credentials() else None,
+                               build_url("forecast"))
+    except Exception as e:
+        st.error(f"Resolution failed: {type(e).__name__}: {e}")
+        return
+    table = [{
+        "Model": r["label"], "Key": r["key"],
+        "Served by": r["provider"] or "-",
+        "Meteomatics": r["mm_state"] or "-",
+        "Open-Meteo": r["om_state"] or "-",
+        "Note": r["reason"],
+    } for r in rows if r["reason"] != "outside the model's domain"]
+    n_ok = sum(1 for r in rows if r["available"])
+    st.markdown(f"{n_ok} models available here, of {len(table)} in domain.")
+    st.dataframe(table, hide_index=True, use_container_width=True)
+
+
 def render_meteomatics_self_test(st, lat: float, lon: float):
     """Admin button: run the vendor's own meta checks for every candidate
     model at this location. Read-only; spends a small number of queries."""
@@ -344,6 +386,8 @@ def render_meteomatics_self_test(st, lat: float, lon: float):
         "which model run is behind the data. About 5 requests per model, "
         "17 models. Nothing is cached and nothing in the dashboard changes."
     )
+    render_model_availability(st, lat, lon)
+    st.markdown("---")
     if st.button("Run Meteomatics self-test", key="diagws_mm_selftest"):
         try:
             from modules.meteomatics_provider import run_meteomatics_self_test
