@@ -1211,7 +1211,7 @@ def _get_site_elevation_m(elev_lat: float, elev_lon: float) -> float:
         )
         if _mm_has_creds():
             elev = fetch_meteomatics_elevation(elev_lat, elev_lon)
-            if elev > 0:
+            if elev is not None and elev > 0:
                 return elev
     except Exception:
         pass
@@ -1945,7 +1945,13 @@ raw_wind_unit  = "KT"
 # but unset, which breaks the multiplication below. The data_ingest layer
 # normally backfills elevation from Open-Meteo's free endpoint, but if that
 # also fails (e.g. simultaneous outage), default to 0 m and continue.
-sfc_elevation  = (data.get('elevation') or 0) * 3.28084
+# Model payload elevation; if the provider sent none (Meteomatics elevation
+# lookup failed), use the site elevation resolved for the sidebar rather than
+# silently treating the site as sea level (2026-12-01).
+_payload_elev_m = data.get('elevation')
+if _payload_elev_m is None and _site_elev_m:
+    _payload_elev_m = _site_elev_m
+sfc_elevation  = (_payload_elev_m or 0) * 3.28084
 
 times_display = []
 for t_str in h["time"]:
