@@ -57,78 +57,83 @@ def get_light_planning_window(lat, lon, start_date, n_days, local_tz):
         delta_days = (local.date() - day_anchor).days
         return h + 24.0 * delta_days
 
+    def _at(day, hour):
+        """Local wall-clock time as an aware datetime. pytz zones must go
+        through localize(); passing them as tzinfo= silently applies the
+        zone's LMT offset (-5:18 for Toronto) instead of EST/EDT."""
+        naive = datetime(day.year, day.month, day.day, hour, 0, 0)
+        if hasattr(local_tz, "localize"):
+            return local_tz.localize(naive)
+        return naive.replace(tzinfo=local_tz)
+
+    def _ev(fn, body):
+        try:
+            return fn(body).datetime().replace(tzinfo=timezone.utc)
+        except (ephem.AlwaysUpError, ephem.NeverUpError):
+            return None
+
     rows = []
     for d in range(n_days):
         night_date = start_date + timedelta(days=d)
-        # Anchor the observer near local noon of this date so next_setting finds
-        # THIS evening's dusk and next_rising finds tomorrow morning's first light.
-        noon_local = datetime(night_date.year, night_date.month, night_date.day,
-                              12, 0, 0, tzinfo=local_tz)
-        noon_utc = noon_local.astimezone(timezone.utc)
+        # The night runs local noon -> next local noon. Every search below is
+        # anchored there so each row describes THIS night, not the previous one.
+        win0 = _at(night_date, 12).astimezone(timezone.utc)
+        win1 = _at(night_date + timedelta(days=1), 12).astimezone(timezone.utc)
 
         sun = ephem.Sun()
         moon = ephem.Moon()
 
-        # --- Civil twilight: sun at -6° ---
+        # --- Civil twilight: sun at -6 deg ---
         obs.horizon = '-6'
-        obs.date = noon_utc
-        try:
-            last_light_utc = obs.next_setting(sun).datetime().replace(tzinfo=timezone.utc)
-        except (ephem.AlwaysUpError, ephem.NeverUpError):
-            last_light_utc = None
-        try:
-            first_light_utc = obs.next_rising(sun).datetime().replace(tzinfo=timezone.utc)
-        except (ephem.AlwaysUpError, ephem.NeverUpError):
-            first_light_utc = None
+        obs.date = win0
+        last_light_utc = _ev(obs.next_setting, sun)
+        first_light_utc = _ev(obs.next_rising, sun)
 
-        # --- Moon rise/set (geometric horizon) ---
-        # Anchor the moon search at LOCAL MIDNIGHT (start of the night's date),
-        # not noon — the moon can rise at any hour, and anchoring at noon would
-        # skip a pre-noon moonrise to the next day. We want the rise/set events
-        # that fall on this calendar day (which then map onto the 18→06 frame;
-        # events before 18:00 simply fall left of the frame and are clipped).
-        midnight_start_local = datetime(night_date.year, night_date.month,
-                                        night_date.day, 0, 0, 0, tzinfo=local_tz)
-        midnight_start_utc = midnight_start_local.astimezone(timezone.utc)
+        # --- Moon up-periods inside the window (geometric horizon) ---
+        # A night can hold two separate up-periods (evening set, then a rise
+        # after midnight), so walk the events rather than taking one rise/set.
         obs.horizon = '0'
-        obs.date = midnight_start_utc
-        try:
-            moonrise_utc = obs.next_rising(moon).datetime().replace(tzinfo=timezone.utc)
-        except (ephem.AlwaysUpError, ephem.NeverUpError):
-            moonrise_utc = None
-        # Moonset must be the set that FOLLOWS this night's moonrise (so the
-        # rise→set pair describes one continuous up-period). Searching from
-        # midnight can return this morning's set (belonging to the previous
-        # night's moon); anchor the set search at the moonrise instead.
-        if moonrise_utc is not None:
-            obs.date = moonrise_utc
-        else:
-            obs.date = midnight_start_utc
-        try:
-            moonset_utc = obs.next_setting(moon).datetime().replace(tzinfo=timezone.utc)
-        except (ephem.AlwaysUpError, ephem.NeverUpError):
-            moonset_utc = None
+        obs.date = win0
+        moon.compute(obs)
+        up = float(moon.alt) > 0
+        cur = win0 if up else None
+        t = win0
+        intervals = []
+        for _ in range(6):
+            obs.date = t
+            nxt = _ev(obs.next_setting if up else obs.next_rising, moon)
+            if nxt is None or nxt >= win1:
+                break
+            if up:
+                intervals.append((cur, nxt))
+            else:
+                cur = nxt
+            up = not up
+            t = nxt + timedelta(minutes=1)
+        if up:
+            intervals.append((cur, win1))
 
         # --- Illumination at local midnight of the night ---
-        midnight_local = datetime(night_date.year, night_date.month, night_date.day,
-                                  23, 59, 0, tzinfo=local_tz)
-        obs.date = midnight_local.astimezone(timezone.utc)
+        obs.date = _at(night_date + timedelta(days=1), 0).astimezone(timezone.utc)
         moon_mid = ephem.Moon(obs)
         moon_ill = int(round(moon_mid.phase))
 
         ll = _local_decimal_hour(last_light_utc, night_date)
         fl = _local_decimal_hour(first_light_utc, night_date)
-        mr = _local_decimal_hour(moonrise_utc, night_date)
-        ms = _local_decimal_hour(moonset_utc, night_date)
+        moon_up = [(_local_decimal_hour(a, night_date), _local_decimal_hour(b, night_date),
+                    a > win0, b < win1) for a, b in intervals]
 
-        # Detect moon-up-all-night: moon rises before dusk AND sets after first
-        # light (or never sets within the window).
+        # Legacy single rise/set: the up-period that overlaps darkness most.
+        mr = ms = None
+        if moon_up:
+            lo, hi = (ll if ll is not None else 18.0), (fl if fl is not None else 30.0)
+            best = max(moon_up, key=lambda iv: min(iv[1], hi) - max(iv[0], lo))
+            mr = best[0] if best[2] else None
+            ms = best[1] if best[3] else None
+
         moon_up_all = False
         if ll is not None and fl is not None:
-            rise_before_dark = (mr is None) or (mr <= ll)
-            set_after_dark = (ms is None) or (ms >= fl)
-            if rise_before_dark and set_after_dark and (mr is not None or ms is not None):
-                moon_up_all = True
+            moon_up_all = any(a <= ll and b >= fl for a, b, _, _ in moon_up)
 
         rows.append({
             "day_abbr": night_date.strftime("%a").upper(),
@@ -138,6 +143,7 @@ def get_light_planning_window(lat, lon, start_date, n_days, local_tz):
             "first_light": round(fl, 3) if fl is not None else None,
             "moonrise": round(mr, 3) if mr is not None else None,
             "moonset": round(ms, 3) if ms is not None else None,
+            "moon_up": [(round(a, 3), round(b, 3), ra, sb) for a, b, ra, sb in moon_up],
             "moon_ill": moon_ill,
             "moon_up_all_night": moon_up_all,
         })
