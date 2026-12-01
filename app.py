@@ -1273,162 +1273,95 @@ def _in_bounds(b):
 
 
 # =============================================================================
-# PROVIDER ROUTING REGISTRY
+# PROVIDER ROUTING REGISTRY — built from modules/model_catalog.py (2026-12-01)
 # =============================================================================
-# Each model declares (primary_provider, target) and an optional fallback.
-# Provider names: "meteomatics" or "open-meteo".
-# Target for meteomatics: the model id (e.g. "mix", "ecmwf-ifs").
-# Target for open-meteo: the full URL endpoint.
-#
-# Availability of each Meteomatics model was verified against the live API
-# (see /pages/99_Meteomatics_Check.py verification log, 2026-05-29):
-#   mix, ecmwf-ifs, ecmwf-aifs, ncep-gfs, ncep-hrrr → reachable
-#   dwd-icon → NOT available on this subscription → ICON Global routes via
-#              Open-Meteo only.
-# Models that have no Meteomatics equivalent (HRDPS, NAM, ACCESS-G) stay
-# Open-Meteo-primary with no fallback.
+# Every model ARMS knows is in the catalogue. Each is probed at this site:
+# Meteomatics first (only where the licence grants it), then Open-Meteo's
+# paid API pinned to that exact model (never a "seamless" blend). The
+# selector shows the best performers; "Show all models" lists every model
+# that answered here. See model_catalog.py for the rule and the probes.
 
 from modules.data_ingest import ProviderRoute
-from modules.meteomatics_provider import has_credentials as _has_mm_credentials
+from modules.meteomatics_provider import (
+    has_credentials as _has_mm_credentials, _get_credentials as _mm_creds_now)
 from modules.open_meteo_endpoints import build_url as _om_url, has_paid_subscription as _om_paid
+from modules import model_catalog as _catalog
 
 _MM_AVAILABLE = _has_mm_credentials()    # config-time check; doesn't hit the API
 _OM_PAID = _om_paid()                    # paid Open-Meteo tier detection
 
-# Display label → (ProviderRoute, run_info_id, in_coverage)
+
+@st.cache_data(ttl=3600, show_spinner="Checking which models serve this location…")
+def _resolve_models_cached(r_lat: float, r_lon: float, mm_on: bool, om_base: str) -> list:
+    """Catalogue resolved at one site (probes cached in model_catalog too).
+    Credentials are read here, on the main thread, and never become a cache
+    key."""
+    creds = _mm_creds_now() if mm_on else None
+    return _catalog.resolve_all(r_lat, r_lon, creds, om_base)
+
+
+_resolved_models = _resolve_models_cached(round(lat, 2), round(lon, 2),
+                                          _MM_AVAILABLE, _om_url("forecast"))
+_resolved_by_label = {r["label"]: r for r in _resolved_models}
+
+# Display label -> (ProviderRoute, run_info_id, in_coverage). Same shape the
+# rest of the app has always used.
 _all_models: dict[str, tuple] = {}
-
-
-def _register_model(label: str, primary: tuple, fallback: tuple | None,
-                    run_id: str, in_coverage: bool) -> None:
-    """Adds a model to the routing registry. Primary providers using
-    Meteomatics are silently re-routed to the fallback if Meteomatics
-    credentials aren't configured."""
-    if primary[0] == "meteomatics" and not _MM_AVAILABLE:
-        # Demote: if no Meteomatics credentials and there's a fallback, use it
-        # as the primary; if no fallback either, the model is unavailable.
-        if fallback is None:
-            in_coverage = False
-            primary = ("meteomatics", primary[1])    # keep so we error sensibly
-        else:
-            primary, fallback = fallback, None
-    _all_models[label] = (
-        ProviderRoute(primary=primary, fallback=fallback, model_label=label),
-        run_id,
-        in_coverage,
+for _r in _resolved_models:
+    if not _r["available"]:
+        continue
+    _run_id = f"om:{_r['om_meta']}" if _r["om_meta"] else _r["key"].lower()
+    _all_models[_r["label"]] = (
+        ProviderRoute(primary=_r["primary"], fallback=_r["fallback"], model_label=_r["label"]),
+        _run_id,
+        True,
     )
 
+_in_coverage_models = list(_all_models.keys())
+_rank_key = f"_arms_rank_{round(lat, 2)}_{round(lon, 2)}"
+SCORECARD_MIN_SAMPLES = 12   # pairs before a model's score can rank it
+_featured = _catalog.featured(_resolved_models, st.session_state.get(_rank_key))
+_featured_labels = [r["label"] for r in _featured]
 
-# Meteomatics MIX — Meteomatics-only, no fallback (proprietary blend)
-_register_model(
-    "Meteomatics MIX",
-    primary=("meteomatics", "mix"),
-    fallback=None,
-    run_id="mix",
-    in_coverage=_MM_AVAILABLE,
-)
+_show_all_models = st.sidebar.checkbox(
+    f"Show all models ({len(_in_coverage_models)} available here)",
+    value=False, key="arms_show_all_models",
+    help="The list shows the best performers at this site by default "
+         "(Model Performance scorecard). Tick to choose any model that "
+         "answered here.")
+if _show_all_models:
+    _model_options = _featured_labels + sorted(
+        [l for l in _in_coverage_models if l not in _featured_labels],
+        key=lambda l: (_resolved_by_label[l]["rank"], _resolved_by_label[l]["res_km"]))
+else:
+    _model_options = list(_featured_labels)
+# Keep the operator's current pick selectable even if it drops out of the
+# featured set between reruns.
+_prev_pick = st.session_state.get("arms_model_choice")
+if _prev_pick in _all_models and _prev_pick not in _model_options:
+    _model_options.append(_prev_pick)
 
-# ECMWF IFS — Meteomatics primary, Open-Meteo fallback
-_register_model(
-    "ECMWF IFS (Global 9km)",
-    primary=("meteomatics", "ecmwf-ifs"),
-    fallback=("open-meteo", _om_url("ecmwf")),
-    run_id="ecmwf",
-    in_coverage=True,
-)
+if not _model_options:
+    st.error("No forecast model answered for this location. Both providers "
+             "were asked for every model in the catalogue; see Diagnostics.")
+    st.stop()
 
-# ECMWF AIFS — Meteomatics only (AI model, no Open-Meteo equivalent)
-_register_model(
-    "ECMWF AIFS (AI model)",
-    primary=("meteomatics", "ecmwf-aifs"),
-    fallback=None,
-    run_id="ecmwf-aifs",
-    in_coverage=_MM_AVAILABLE,
-)
-
-# GFS — Meteomatics primary, Open-Meteo fallback
-_register_model(
-    "GFS (Global 13km)",
-    primary=("meteomatics", "ncep-gfs"),
-    fallback=("open-meteo", _om_url("gfs")),
-    run_id="gfs",
-    in_coverage=True,
-)
-
-# HRDPS — Open-Meteo only (Meteomatics doesn't carry it)
-_register_model(
-    "HRDPS (Canada 2.5km)",
-    primary=("open-meteo", _om_url("gem")),
-    fallback=None,
-    run_id="hrdps",
-    in_coverage=_in_bounds(_HRDPS_BOUNDS),
-)
-
-# HRRR CONUS — Meteomatics primary, Open-Meteo fallback
-_register_model(
-    "HRRR (CONUS 3km)",
-    primary=("meteomatics", "ncep-hrrr"),
-    fallback=("open-meteo", _om_url("gfs?models=ncep_hrrr_conus")),
-    run_id="hrrr",
-    in_coverage=_in_bounds(_HRRR_NAM_BOUNDS),
-)
-
-# NAM removed 2026-11-25: NCEP retired NAM on 2026-11-03 (successor RRFS).
-# Open-Meteo's NAM feed stopped updating and now returns null for every hour,
-# which the Impact Matrix rendered as FLIGHT AUTHORIZED.
-
-# ICON Global — Open-Meteo only (DWD ICON not in current Meteomatics subscription)
-_register_model(
-    "ICON (Global 13km)",
-    primary=("open-meteo", _om_url("dwd-icon")),
-    fallback=None,
-    run_id="icon",
-    in_coverage=True,
-)
-
-# ICON-EU — Open-Meteo only (regional Europe)
-_register_model(
-    "ICON-EU (Europe 7km)",
-    primary=("open-meteo", _om_url("dwd-icon")),
-    fallback=None,
-    run_id="icon-eu",
-    in_coverage=_in_bounds(_ICONEU_BOUNDS),
-)
-
-# Build dropdown of in-coverage models
-_in_coverage_models = [name for name, (_route, _id, ok) in _all_models.items() if ok]
-_out_of_coverage = [name for name, (_route, _id, ok) in _all_models.items() if not ok]
-
-# Priority ordering — Meteomatics MIX surfaces first as the operational default;
-# then highest-resolution regional models, then global models.
-_priority = [
-    "Meteomatics MIX",                  # default first-load (best 0-24h);
-                                        # emergency substitution covers outages
-    "HRDPS (Canada 2.5km)",             # Canada regional
-    "HRRR (CONUS 3km)",                 # CONUS rapid update
-    "ICON-EU (Europe 7km)",             # Europe regional
-    "ECMWF IFS (Global 9km)",           # global high-quality
-    "ECMWF AIFS (AI model)",            # global AI
-    "GFS (Global 13km)",                # global American
-    "ICON (Global 13km)",               # global German
-]
-_model_options = sorted(_in_coverage_models,
-                        key=lambda n: _priority.index(n) if n in _priority else 99)
-
-# Default = Meteomatics MIX when available, otherwise the first in-coverage model
-_default_model = "Meteomatics MIX" if "Meteomatics MIX" in _model_options else (_model_options[0] if _model_options else None)
-_default_idx = _model_options.index(_default_model) if _default_model in _model_options else 0
+# Default = Meteomatics MIX when available, otherwise the first featured model
+_default_model = "Meteomatics MIX" if "Meteomatics MIX" in _model_options else _model_options[0]
+_default_idx = _model_options.index(_default_model)
 
 model_choice = st.sidebar.selectbox(
     "Forecast Model:",
     options=_model_options,
     index=_default_idx,
+    key="arms_model_choice",
 )
 
-# Show what's NOT available so the operator understands the gap
-if _out_of_coverage:
-    _unavail_str = ", ".join(name.split(" (")[0] for name in _out_of_coverage)
-    st.sidebar.caption(f"Not available at this location: {_unavail_str}")
+_sel = _resolved_by_label.get(model_choice)
+if _sel:
+    _prov = "Meteomatics" if _sel["provider"] == "meteomatics" else "Open-Meteo"
+    st.sidebar.caption(f"Served by {_prov}"
+                       + (f" · {_sel['reason']}" if _sel["reason"] else ""))
 
 
 def log_refresh_callback():
@@ -1859,8 +1792,8 @@ elif "error" in data and data["error"]:
         # couldn't have selected. Without this, a site outside HRDPS's domain
         # (e.g. 27.7N 85.3E, Nepal) would attempt a Canada-only 2.5 km model
         # and could surface out-of-domain data as an authoritative brief.
-        _sub_candidates = ["HRDPS (Canada 2.5km)", "ECMWF IFS (Global 9km)",
-                           "GFS (Global 13km)", "ICON (Global 13km)"]
+        # Candidates: models served by Open-Meteo here, best first.
+        _sub_candidates = [r["label"] for r in _featured if r["provider"] == "open-meteo"][:4]
         for _sub in _sub_candidates:
             if _sub == model_choice or _sub not in _all_models:
                 continue
@@ -3305,10 +3238,11 @@ st.divider()
 st.subheader("Model Analysis")
 
 @st.cache_data(ttl=3600, show_spinner="Fetching multi-model ensemble...")
-def _fetch_ensemble_cached(e_lat: float, e_lon: float, e_tz: str = None) -> dict:
-    """Fetches all NWP models and computes ensemble analysis + comparison
-    matrix. Cached 1 hour."""
-    models = fetch_all_models(e_lat, e_lon)
+def _fetch_ensemble_cached(e_lat: float, e_lon: float, e_tz: str = None,
+                           e_members: tuple = None) -> dict:
+    """Fetches the featured NWP models and computes ensemble analysis +
+    comparison matrix. Cached 1 hour, keyed on the member set."""
+    models = fetch_all_models(e_lat, e_lon, members=e_members)
     if not models:
         return {"error": "No models returned data."}
 
@@ -3320,9 +3254,11 @@ def _fetch_ensemble_cached(e_lat: float, e_lon: float, e_tz: str = None) -> dict
     matrix = build_model_matrix(models, n_hours=48, start_offset=0, tz_str=e_tz)
     matrix_notes = summarize_matrix(matrix)
 
+    from modules.ensemble_analysis import _LAST_PROVIDERS as _ens_providers
     return {
         "model_count": len(models),
         "models_used": [m.name for m in models],
+        "providers": dict(_ens_providers),
         "matrix": matrix,
         "matrix_notes": matrix_notes,
         "blocks": [
@@ -3353,7 +3289,13 @@ def _fetch_ensemble_cached(e_lat: float, e_lon: float, e_tz: str = None) -> dict
         "overall_confidence": "HIGH",
     }
 
-_ens = _fetch_ensemble_cached(lat, lon, tz_str)
+# Model Analysis members = the featured set (best performers, MIX always
+# included), from the catalogue resolved for this site.
+_ens_members = tuple(
+    (r["key"], r["primary"][0], r["primary"][1],
+     r["fallback"][1] if r["fallback"] else None)
+    for r in _featured)
+_ens = _fetch_ensemble_cached(lat, lon, tz_str, _ens_members)
 
 if _ens.get("error"):
     st.warning(f"Model analysis unavailable: {_ens['error']}")
@@ -3389,7 +3331,8 @@ else:
     # above 1, which tells the operator nothing except that a number is wrong.
     _attempted = (_ens.get("matrix") or {}).get("attempted_models") or []
     _reporting = list(_ens_brief.models_used)
-    _missing = [m for m in _attempted if m not in _reporting]
+    _dupe_names = {d for d, _s in ((_ens.get("matrix") or {}).get("duplicate_members") or [])}
+    _missing = [m for m in _attempted if m not in _reporting and m not in _dupe_names]
 
     if _missing:
         _count_txt = (f'{len(_reporting)} of {len(_attempted)} models reporting'
@@ -3399,8 +3342,20 @@ else:
         _count_txt = f'{len(_reporting)} models reporting'
 
     _missing_html = ""
+    _prov_map = _ens.get("providers") or {}
+    if _prov_map:
+        _mm_names = [k for k, v in _prov_map.items() if v == "meteomatics"]
+        _fb_names = [k for k, v in _prov_map.items() if "fallback" in v]
+        _om_names = [k for k, v in _prov_map.items() if v == "open-meteo"]
+        _bits = []
+        if _mm_names: _bits.append(f"Meteomatics: {', '.join(_mm_names)}")
+        if _om_names: _bits.append(f"Open-Meteo: {', '.join(_om_names)}")
+        if _fb_names: _bits.append(f"Open-Meteo fallback: {', '.join(_fb_names)}")
+        _missing_html += (
+            f'<div style="font-size:0.68rem;color:#8A94A6;margin-top:3px;">'
+            f'{" · ".join(_bits)}</div>')
     if _missing:
-        _missing_html = (
+        _missing_html += (
             f'<div style="font-size:0.68rem;color:#8A94A6;margin-top:3px;">'
             f'No data returned from {", ".join(_missing)} — excluded from '
             f'the comparison rather than substituted.</div>'
@@ -3830,7 +3785,8 @@ else:
     st.caption("Trailing 24-hour MAE of each model against the surface observation network.")
 
     @st.cache_data(ttl=1800, show_spinner="Scoring models against actuals…")
-    def _fetch_scorecard_cached(sc_lat: float, sc_lon: float, sc_icao: str) -> dict:
+    def _fetch_scorecard_cached(sc_lat: float, sc_lon: float, sc_icao: str,
+                                sc_candidates: tuple = None) -> dict:
         """Fetches trailing 24h performance scorecard. Cached 30 min."""
         sb = _safe_get_supabase()
         # Optional Synoptic API token (falls back to demotoken if absent).
@@ -3844,13 +3800,32 @@ else:
             sb_client=sb,
             synoptic_token=synoptic_tok,
             mesonet_radius_km=75.0,
+            candidates=sc_candidates,
         )
 
     # A scorecard failure must announce itself. An exception here previously
     # left the section empty, which reads as "no observations" — a very
     # different and far less alarming statement than "the scorer crashed".
     try:
-        _sc = _fetch_scorecard_cached(lat, lon, icao)
+        # Every model available at this site is tracked (owner decision).
+        _sc_candidates = tuple(
+            (r["key"], f"meteomatics://{r['primary'][1]}" if r["primary"][0] == "meteomatics"
+             else r["primary"][1])
+            for r in _resolved_models if r["available"])
+        _sc = _fetch_scorecard_cached(lat, lon, icao, _sc_candidates)
+        # Ranking for the selector and Model Analysis: models scored on at
+        # least SCORECARD_MIN_SAMPLES pairs, best composite first. Takes effect
+        # on the next rerun; until then the default order is used.
+        try:
+            _ranked = sorted(
+                [m for m in (_sc.get("models") or [])
+                 if m.get("status") == "OK"
+                 and (m.get("sample_count") or 0) >= SCORECARD_MIN_SAMPLES
+                 and m.get("composite_score") not in (None, float("inf"))],
+                key=lambda m: m["composite_score"])
+            st.session_state[_rank_key] = [m["name"] for m in _ranked]
+        except Exception:
+            pass
     except Exception as _sc_err:
         st.error(
             "Model Performance scoring failed. This is an ARMS fault, not an "
@@ -4660,7 +4635,8 @@ elif _dc_type == "Drone Sounding":
 
                 with st.spinner(f"Verifying {_profile.n_samples}-sample ascent "
                                 f"against all models..."):
-                    _pv = verify_sounding_csv(_ds_text, in_conus=_ds_in_conus, bin_ft=float(_ds_bin))
+                    _pv = verify_sounding_csv(_ds_text, in_conus=_ds_in_conus, bin_ft=float(_ds_bin),
+                        catalog_ctx=(_mm_creds_now() if _MM_AVAILABLE else None, _om_url("forecast")))
 
                 # Stash the result so the Model Performance page can reference the
                 # most recent sounding verification this session.
@@ -4860,7 +4836,8 @@ elif _dc_type == "MWS Station":
                 _mws_conus = (24.0 <= _mws_prof.lat <= 50.0) and (-125.0 <= _mws_prof.lon <= -66.0)
                 with st.spinner(f"Verifying {_mws_prof.n_samples}-sample station series "
                                 f"against all models..."):
-                    _mv = verify_sounding_csv(_mws_text, in_conus=_mws_conus, bin_ft=150.0)
+                    _mv = verify_sounding_csv(_mws_text, in_conus=_mws_conus, bin_ft=150.0,
+                        catalog_ctx=(_mm_creds_now() if _MM_AVAILABLE else None, _om_url("forecast")))
                 with _mws_right:
                     if _mv is None or not _mv.model_scores:
                         st.warning("Series parsed, but no model data could be fetched "
