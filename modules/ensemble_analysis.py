@@ -159,6 +159,12 @@ _DEFAULT_RES_KM = 25.0
 def _resolution_rank(model_name: str) -> float:
     """Returns the sort key (km) for a model name. Lower = finer = sorts first.
     Tolerates name variants (e.g. 'HRDPS (regional)') by prefix match."""
+    try:
+        from modules.model_catalog import BY_KEY as _CAT
+        if model_name in _CAT:
+            return _CAT[model_name].res_km
+    except ImportError:
+        pass
     if model_name in MODEL_RESOLUTION_KM:
         return MODEL_RESOLUTION_KM[model_name]
     # Prefix / contains match for decorated names
@@ -484,7 +490,7 @@ def _fetch_model_meteomatics(lat: float, lon: float, model: str = "mix",
     return mf
 
 
-def fetch_all_models(lat: float, lon: float) -> list:
+def fetch_all_models(lat: float, lon: float, members: tuple = None) -> list:
     """Fetches the active ensemble for this location. Returns list of valid
     ModelForecast objects.
 
@@ -502,6 +508,13 @@ def fetch_all_models(lat: float, lon: float) -> list:
     Sites in Canada outside CONUS get ~5 models; CONUS sites with Meteomatics
     get ~8.
     """
+    # Catalogue-driven membership (2026-12-01). `members` is a tuple of
+    # (key, provider, target, fallback_url_or_None) from model_catalog,
+    # resolved and probed on the main thread. The legacy fixed list below
+    # only runs when no members are passed.
+    if members:
+        return _fetch_members(lat, lon, members)
+
     regional_name, regional_url = _select_regional_model(lat, lon)
 
     # Build the active model list. Use MODEL_ROUTES wherever possible to get
@@ -646,6 +659,70 @@ def fetch_all_models(lat: float, lon: float) -> list:
 # single common time axis (the union of hours, hourly cadence) so a column
 # always represents the same valid time across every model, even if providers
 # return slightly different start hours or horizons.
+
+def _fetch_members(lat: float, lon: float, members: tuple) -> list:
+    """Fetch catalogue members in parallel. A Meteomatics member that fails
+    falls back to its Open-Meteo feed when one exists, and says so in
+    _LAST_PROVIDERS. Duplicate members (identical numbers) are dropped, as in
+    the legacy path."""
+    from concurrent.futures import ThreadPoolExecutor
+    global _LAST_ATTEMPTED_MODELS, _LAST_PROVIDERS, _LAST_DUPLICATE_MEMBERS
+    _LAST_ATTEMPTED_MODELS = [m[0] for m in members]
+
+    def one(m):
+        key, provider, target, fallback = m
+        mf, served = None, None
+        if provider == "meteomatics":
+            mf = _fetch_model_meteomatics(lat, lon, model=target, display_name=key)
+            served = "meteomatics"
+            if (mf is None or not mf.valid) and fallback:
+                mf = _fetch_model(key, fallback, lat, lon)
+                served = "open-meteo (fallback)"
+        else:
+            mf = _fetch_model(key, target, lat, lon)
+            served = "open-meteo"
+        return key, mf, served
+
+    results, providers = [], {}
+    with ThreadPoolExecutor(max_workers=max(2, min(8, len(members)))) as ex:
+        for key, mf, served in ex.map(one, members):
+            if mf is not None and mf.valid:
+                results.append(mf)
+                providers[key] = served
+    _LAST_PROVIDERS = providers
+
+    kept, dupes = [], []
+    for mf in results:
+        twin = next((k for k in kept if _members_identical(k, mf)), None)
+        if twin is not None:
+            dupes.append((mf.name, twin.name))
+            continue
+        kept.append(mf)
+    _LAST_DUPLICATE_MEMBERS = dupes
+    return kept
+
+
+def _members_identical(a, b) -> bool:
+    """True when two members carry effectively the same wind and temperature."""
+    for key, tol in (("wind_kt", 0.1), ("temp_c", 0.05)):
+        sa, sb = getattr(a, key, None) or [], getattr(b, key, None) or []
+        n = min(len(sa), len(sb))
+        if n < 6:
+            return False
+        pairs = 0
+        for i in range(n):
+            if sa[i] is None or sb[i] is None:
+                continue
+            pairs += 1
+            if abs(sa[i] - sb[i]) > tol:
+                return False
+        if pairs < 6:
+            return False
+    return True
+
+
+_LAST_PROVIDERS: dict = {}
+
 
 def build_model_matrix(models: list, n_hours: int = 24,
                        start_offset: int = 0, tz_str: str = None) -> dict:
